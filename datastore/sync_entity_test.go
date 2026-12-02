@@ -1134,6 +1134,59 @@ func (suite *SyncEntityTestSuite) TestClearServerDataLegacyMissingMtime() {
 	suite.Empty(remaining, "row should be deleted even without Mtime")
 }
 
+// The BRAVE_NEWS_SUBSCRIPTION data type (EntitySpecifics field 10000002) must
+// be extracted from the protobuf tag by CreateDBSyncEntity, and its specifics
+// must round-trip through InsertSyncEntity and GetUpdatesForType.
+func (suite *SyncEntityTestSuite) TestBraveNewsSubscriptionCommitAndGetUpdates() {
+	const braveNewsSubscriptionDataType = 10000002
+	subscription := &sync_pb.BraveNewsSubscriptionSpecifics{
+		ChangedAtWindowsEpochMicros: aws.Int64(13350000000000000),
+		Subscription: &sync_pb.BraveNewsSubscriptionSpecifics_DirectFeed_{
+			DirectFeed: &sync_pb.BraveNewsSubscriptionSpecifics_DirectFeed{
+				Id:        aws.String("feed_id"),
+				SourceUrl: aws.String("https://example.com/feed.xml"),
+				Title:     aws.String("Example"),
+			},
+		},
+	}
+	pbEntity := sync_pb.SyncEntity{
+		IdString:      aws.String("brave_news_subscription_id"),
+		Version:       aws.Int64(0),
+		Name:          aws.String("direct_feed:feed_id"),
+		NonUniqueName: aws.String("direct_feed:feed_id"),
+		ClientTagHash: aws.String("brave_news_client_tag_hash"),
+		Deleted:       aws.Bool(false),
+		Folder:        aws.Bool(false),
+		Specifics: &sync_pb.EntitySpecifics{
+			SpecificsVariant: &sync_pb.EntitySpecifics_BraveNewsSubscription{
+				BraveNewsSubscription: subscription,
+			},
+		},
+	}
+
+	dbEntity, err := datastore.CreateDBSyncEntity(
+		&pbEntity, aws.String("guid"), "bn_client")
+	suite.Require().NoError(err, "CreateDBSyncEntity should succeed")
+	suite.Require().NotNil(dbEntity.DataType)
+	suite.Equal(braveNewsSubscriptionDataType, *dbEntity.DataType)
+
+	_, err = suite.dynamo.InsertSyncEntity(context.Background(), dbEntity)
+	suite.Require().NoError(err, "InsertSyncEntity should succeed")
+
+	hasChangesRemaining, syncItems, err := suite.dynamo.GetUpdatesForType(
+		context.Background(), braveNewsSubscriptionDataType, 0, true, "bn_client",
+		100)
+	suite.Require().NoError(err, "GetUpdatesForType should succeed")
+	suite.False(hasChangesRemaining)
+	suite.Require().Len(syncItems, 1)
+
+	var gotSpecifics sync_pb.EntitySpecifics
+	err = proto.Unmarshal(syncItems[0].Specifics, &gotSpecifics)
+	suite.Require().NoError(err, "Unmarshal specifics should succeed")
+	suite.Empty(cmp.Diff(subscription, gotSpecifics.GetBraveNewsSubscription(),
+		protocmp.Transform()))
+}
+
 func TestSyncEntityTestSuite(t *testing.T) {
 	suite.Run(t, new(SyncEntityTestSuite))
 }
