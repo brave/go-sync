@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	_ "net/http/pprof" //nolint:gosec // G108: pprof is served on a separate listener (:6061), gated by PPROF_ENABLED
@@ -12,14 +14,14 @@ import (
 	"syscall"
 	"time"
 
-	appctx "github.com/brave-intl/bat-go/libs/context"
-	"github.com/brave-intl/bat-go/libs/handlers"
-	"github.com/brave-intl/bat-go/libs/logging"
-	batware "github.com/brave-intl/bat-go/libs/middleware"
 	sentry "github.com/getsentry/sentry-go"
 	"github.com/go-chi/chi/v5"
 	chiware "github.com/go-chi/chi/v5/middleware"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/diode"
 	"github.com/rs/zerolog/hlog"
 	"github.com/rs/zerolog/log"
 
@@ -36,14 +38,47 @@ var (
 	version           string
 	buildTime         string
 	healthCheckActive = true
+
+	droppedLogTotal = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "dropped_log_events_total",
+		Help: "A counter for the number of dropped log messages",
+	})
 )
 
 type baseCtxFunc = func(net.Listener) context.Context
 
+type healthCheckData struct {
+	BuildTime string `json:"buildTime"`
+	Commit    string `json:"commit"`
+	Version   string `json:"version"`
+}
+
+type healthCheckResponse struct {
+	Data healthCheckData `json:"data"`
+}
+
 func setupLogger(ctx context.Context) (context.Context, *zerolog.Logger) {
-	ctx = context.WithValue(ctx, appctx.EnvironmentCTXKey, os.Getenv("ENV"))
-	ctx = context.WithValue(ctx, appctx.LogLevelCTXKey, zerolog.WarnLevel)
-	return logging.SetupLogger(ctx)
+	var output io.Writer = zerolog.ConsoleWriter{Out: os.Stdout}
+	if os.Getenv("ENV") != "local" {
+		// The diode writer drops log messages instead of blocking requests when stdout is slow.
+		output = diode.NewWriter(os.Stdout, 1000, 20*time.Millisecond, func(missed int) {
+			droppedLogTotal.Add(float64(missed))
+		})
+	}
+	lg := zerolog.New(output).With().Timestamp().Logger().Level(zerolog.WarnLevel)
+	return lg.WithContext(ctx), &lg
+}
+
+func healthCheck(w http.ResponseWriter, _ *http.Request) {
+	if !healthCheckActive {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	rsp := healthCheckResponse{Data: healthCheckData{BuildTime: buildTime, Commit: commit, Version: version}}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(rsp); err != nil {
+		log.Error().Err(err).Msg("Write health check response failed")
+	}
 }
 
 func setupRouter(ctx context.Context, logger *zerolog.Logger) (context.Context, *chi.Mux) {
@@ -59,11 +94,10 @@ func setupRouter(ctx context.Context, logger *zerolog.Logger) (context.Context, 
 		r.Use(hlog.NewHandler(*logger))
 		r.Use(hlog.UserAgentHandler("user_agent"))
 		r.Use(hlog.RequestIDHandler("req_id", "Request-Id"))
-		r.Use(batware.RequestLogger(logger))
+		r.Use(middleware.RequestLogger)
 	}
 
 	r.Use(chiware.Timeout(60 * time.Second))
-	r.Use(batware.BearerToken)
 	r.Use(middleware.CommonResponseHeaders)
 
 	db, err := datastore.NewDynamo()
@@ -82,7 +116,7 @@ func setupRouter(ctx context.Context, logger *zerolog.Logger) (context.Context, 
 	r.Mount("/v2", controller.SyncRouter(
 		cache,
 		datastore.NewDatastoreWithPrometheus(db, "dynamo")))
-	r.Get("/metrics", batware.Metrics())
+	r.Get("/metrics", promhttp.Handler().ServeHTTP)
 
 	log.Info().
 		Str("version", version).
@@ -90,14 +124,7 @@ func setupRouter(ctx context.Context, logger *zerolog.Logger) (context.Context, 
 		Str("buildTime", buildTime).
 		Msg("server starting up")
 
-	healthCheckHandler := func(w http.ResponseWriter, r *http.Request) {
-		if healthCheckActive {
-			handlers.HealthCheckHandler(version, buildTime, commit, nil, nil)(w, r)
-		} else {
-			w.WriteHeader(http.StatusGone)
-		}
-	}
-	r.Get("/health-check", healthCheckHandler)
+	r.Get("/health-check", healthCheck)
 	return ctx, r
 }
 
