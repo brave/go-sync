@@ -39,6 +39,29 @@ func TestPing(t *testing.T) {
 	assert.Equal(t, expected, string(actual))
 }
 
+func TestHealthCheck(t *testing.T) {
+	req, err := http.NewRequest("GET", "/health-check", nil)
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req.WithContext(serverCtx))
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, "application/json", rr.Header().Get("Content-Type"))
+	assert.JSONEq(t, `{"data":{"buildTime":"","commit":"","version":""}}`, rr.Body.String())
+}
+
+func TestHealthCheckInactive(t *testing.T) {
+	server.SetHealthCheckActive(false)
+	t.Cleanup(func() { server.SetHealthCheckActive(true) })
+
+	req, err := http.NewRequest("GET", "/health-check", nil)
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, req.WithContext(serverCtx))
+	assert.Equal(t, http.StatusGone, rr.Code)
+}
+
 func TestCommand(t *testing.T) {
 	req, err := http.NewRequest("POST", "/v2/command/", nil)
 	require.NoError(t, err)

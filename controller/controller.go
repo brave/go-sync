@@ -5,8 +5,6 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/brave-intl/bat-go/libs/closers"
-	"github.com/brave-intl/bat-go/libs/middleware"
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog/log"
 	"google.golang.org/protobuf/proto"
@@ -28,7 +26,7 @@ func SyncRouter(cache *cache.Cache, datastore datastore.Datastore) chi.Router {
 	r := chi.NewRouter()
 	r.Use(syncMiddleware.Auth)
 	r.Use(syncMiddleware.DisabledChain)
-	r.Method("POST", "/command/", middleware.InstrumentHandler("Command", Command(cache, datastore)))
+	r.Method("POST", "/command/", syncMiddleware.InstrumentHandler("Command", Command(cache, datastore)))
 	return r
 }
 
@@ -51,7 +49,7 @@ func Command(cache *cache.Cache, db datastore.Datastore) http.HandlerFunc {
 				http.Error(w, "Create gzip reader failed", http.StatusInternalServerError)
 				return
 			}
-			defer closers.Panic(ctx, gr)
+			defer gr.Close()
 			reader = gr
 		}
 
