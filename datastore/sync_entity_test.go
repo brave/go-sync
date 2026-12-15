@@ -542,8 +542,8 @@ func (suite *SyncEntityTestSuite) TestUpdateSyncEntity_NonExistentItem() {
 	suite.Empty(syncItems, "Failed updates should not create items")
 }
 
-func (suite *SyncEntityTestSuite) TestUpdateSyncEntity_ContactInfoUpsertAfterPurge() {
-	entity := datastore.SyncEntity{
+func newContactInfoEntity() datastore.SyncEntity {
+	return datastore.SyncEntity{
 		ClientID:               "client1",
 		ID:                     "id1",
 		ParentID:               aws.String("parentID"),
@@ -562,33 +562,70 @@ func (suite *SyncEntityTestSuite) TestUpdateSyncEntity_ContactInfoUpsertAfterPur
 		DataType:               aws.Int(datastore.ContactInfoTypeID),
 		DataTypeMtime:          aws.String(strconv.Itoa(datastore.ContactInfoTypeID) + "#12345678"),
 	}
-	conflict, err := suite.dynamo.InsertSyncEntity(context.Background(), &entity)
-	suite.Require().NoError(err, "InsertSyncEntity should succeed")
-	suite.False(conflict, "Successful insert should not have conflict")
+}
 
-	key, err := attributevalue.MarshalMap(datastore.PrimaryKey{ClientID: entity.ClientID, ID: entity.ID})
+func (suite *SyncEntityTestSuite) deleteItem(clientID string, id string) {
+	key, err := attributevalue.MarshalMap(datastore.PrimaryKey{ClientID: clientID, ID: id})
 	suite.Require().NoError(err, "MarshalMap should succeed")
 	_, err = suite.dynamo.DeleteItem(context.Background(), &dynamodb.DeleteItemInput{
 		Key:       key,
 		TableName: aws.String(datastore.Table),
 	})
 	suite.Require().NoError(err, "DeleteItem should succeed")
-	syncItems, err := datastoretest.ScanSyncEntities(suite.dynamo)
-	suite.Require().NoError(err, "ScanSyncEntities should succeed")
-	suite.Empty(syncItems, "Sync item should be purged")
+}
+
+func (suite *SyncEntityTestSuite) TestUpdateSyncEntity_ContactInfoRecreateAfterPurge() {
+	entity := newContactInfoEntity()
+	conflict, err := suite.dynamo.InsertSyncEntity(context.Background(), &entity)
+	suite.Require().NoError(err, "InsertSyncEntity should succeed")
+	suite.False(conflict, "Successful insert should not have conflict")
+	suite.deleteItem(entity.ClientID, entity.ID)
 
 	conflict, deleted, err := suite.dynamo.UpdateSyncEntity(context.Background(), &entity, *entity.Version)
 	suite.Require().NoError(err, "UpdateSyncEntity should succeed")
-	suite.False(conflict, "Contact info upsert should not have conflict")
+	suite.False(conflict, "Recreating a purged item with a tag item should not have conflict")
 	suite.False(deleted, "Non-delete operation should return false")
+
+	syncItems, err := datastoretest.ScanSyncEntities(suite.dynamo)
+	suite.Require().NoError(err, "ScanSyncEntities should succeed")
+	suite.Equal([]datastore.SyncEntity{entity}, syncItems)
+
+	// Soft-deleting a purged item recreates it as a tombstone and removes the
+	// tag item.
+	suite.deleteItem(entity.ClientID, entity.ID)
+	entity.Deleted = aws.Bool(true)
+	conflict, deleted, err = suite.dynamo.UpdateSyncEntity(context.Background(), &entity, *entity.Version)
+	suite.Require().NoError(err, "UpdateSyncEntity should succeed")
+	suite.False(conflict, "Soft-deleting a purged item with a tag item should not have conflict")
+	suite.True(deleted, "Soft-delete should return true")
 
 	syncItems, err = datastoretest.ScanSyncEntities(suite.dynamo)
 	suite.Require().NoError(err, "ScanSyncEntities should succeed")
 	suite.Equal([]datastore.SyncEntity{entity}, syncItems)
-
 	tagItems, err := datastoretest.ScanTagItems(suite.dynamo)
 	suite.Require().NoError(err, "ScanTagItems should succeed")
-	suite.Len(tagItems, 1, "Tag item from the original insert should remain")
+	suite.Empty(tagItems, "Tag item should be deleted")
+}
+
+func (suite *SyncEntityTestSuite) TestUpdateSyncEntity_ContactInfoConflicts() {
+	entity := newContactInfoEntity()
+	conflict, err := suite.dynamo.InsertSyncEntity(context.Background(), &entity)
+	suite.Require().NoError(err, "InsertSyncEntity should succeed")
+	suite.False(conflict, "Successful insert should not have conflict")
+
+	conflict, _, err = suite.dynamo.UpdateSyncEntity(context.Background(), &entity, 12345)
+	suite.Require().NoError(err, "UpdateSyncEntity should succeed")
+	suite.True(conflict, "Stale version should have conflict")
+
+	suite.deleteItem(entity.ClientID, entity.ID)
+	suite.deleteItem(entity.ClientID, "Client#"+*entity.ClientDefinedUniqueTag)
+	conflict, _, err = suite.dynamo.UpdateSyncEntity(context.Background(), &entity, *entity.Version)
+	suite.Require().NoError(err, "UpdateSyncEntity should succeed")
+	suite.True(conflict, "Missing item without a tag item should have conflict")
+
+	syncItems, err := datastoretest.ScanSyncEntities(suite.dynamo)
+	suite.Require().NoError(err, "ScanSyncEntities should succeed")
+	suite.Empty(syncItems, "Item should not be recreated without a tag item")
 }
 
 func (suite *SyncEntityTestSuite) TestUpdateSyncEntity_ContactInfoPreservesExistingAttributes() {

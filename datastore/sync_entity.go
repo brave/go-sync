@@ -552,13 +552,32 @@ func (dynamo *Dynamo) UpdateSyncEntity(ctx context.Context, entity *SyncEntity, 
 
 	// Soft-delete a sync item with a client tag, use a transaction to delete its
 	// tag item too.
-	if entity.Deleted != nil && entity.ClientDefinedUniqueTag != nil && *entity.Deleted &&
-		*entity.DataType != HistoryTypeID {
-		return dynamo.softDeleteSyncEntityWithClientTag(ctx, entity, key, expr)
+	isSoftDeleteWithClientTag := entity.Deleted != nil && entity.ClientDefinedUniqueTag != nil &&
+		*entity.Deleted && *entity.DataType != HistoryTypeID
+
+	var conflict, deleted bool
+	if isSoftDeleteWithClientTag {
+		conflict, deleted, err = dynamo.softDeleteSyncEntityWithClientTag(ctx, entity, key, expr)
+	} else {
+		conflict, deleted, err = dynamo.updateSyncItem(ctx, entity, key, expr)
 	}
 
-	// Not deleting a sync item with a client tag, do a normal update on sync
-	// item.
+	// Previous contact info stored in plaintext may have been purged, so
+	// recreate the item rather than returning a conflict the client can't
+	// resolve.
+	if err == nil && conflict && *entity.DataType == ContactInfoTypeID && entity.ClientDefinedUniqueTag != nil {
+		conflict, deleted, err = dynamo.recreatePurgedSyncEntity(ctx, entity, key, isSoftDeleteWithClientTag)
+	}
+
+	return conflict, deleted, err
+}
+
+func (dynamo *Dynamo) updateSyncItem(
+	ctx context.Context,
+	entity *SyncEntity,
+	key map[string]types.AttributeValue,
+	expr expression.Expression,
+) (bool, bool, error) {
 	input := &dynamodb.UpdateItemInput{
 		Key:                       key,
 		ExpressionAttributeNames:  expr.Names(),
@@ -597,11 +616,7 @@ func (dynamo *Dynamo) UpdateSyncEntity(ctx context.Context, entity *SyncEntity, 
 	return false, deleted, nil
 }
 
-func buildUpdateSyncEntityExpression(entity *SyncEntity, oldVersion int64) (expression.Expression, error) {
-	// Previous contact info stored in plaintext may have been purged, so upsert
-	// encrypted data to avoid conflict.
-	isUpsert := *entity.DataType == ContactInfoTypeID
-
+func buildSyncEntityUpdate(entity *SyncEntity) expression.UpdateBuilder {
 	update := expression.Set(expression.Name("Version"), expression.Value(entity.Version))
 	update = update.Set(expression.Name("Mtime"), expression.Value(entity.Mtime))
 	update = update.Set(expression.Name("Specifics"), expression.Value(entity.Specifics))
@@ -626,34 +641,105 @@ func buildUpdateSyncEntityExpression(entity *SyncEntity, oldVersion int64) (expr
 	if entity.Folder != nil {
 		update = update.Set(expression.Name("Folder"), expression.Value(entity.Folder))
 	}
-
-	builder := expression.NewBuilder()
-	if isUpsert {
-		// Populate attributes that would otherwise be missing if the upsert
-		// creates a new item.
-		update = setIfNotExists(update, "DataType", entity.DataType)
-		update = setIfNotExists(update, "Ctime", entity.Ctime)
-		update = setIfNotExists(update, "ClientDefinedUniqueTag", entity.ClientDefinedUniqueTag)
-		update = setIfNotExists(update, "OriginatorCacheGUID", entity.OriginatorCacheGUID)
-		update = setIfNotExists(update, "OriginatorClientItemID", entity.OriginatorClientItemID)
-	} else {
-		// condition to ensure the request is update only...
-		cond := expression.AttributeExists(expression.Name(pk))
-		// ...and the version matches, if applicable
-		if *entity.DataType != HistoryTypeID {
-			cond = expression.And(cond, expression.Name("Version").Equal(expression.Value(oldVersion)))
-		}
-		builder = builder.WithCondition(cond)
-	}
-
-	return builder.WithUpdate(update).Build()
+	return update
 }
 
-func setIfNotExists[T any](update expression.UpdateBuilder, name string, value *T) expression.UpdateBuilder {
+func buildUpdateSyncEntityExpression(entity *SyncEntity, oldVersion int64) (expression.Expression, error) {
+	// condition to ensure the request is update only...
+	cond := expression.AttributeExists(expression.Name(pk))
+	// ...and the version matches, if applicable
+	if *entity.DataType != HistoryTypeID {
+		cond = expression.And(cond, expression.Name("Version").Equal(expression.Value(oldVersion)))
+	}
+	return expression.NewBuilder().WithCondition(cond).WithUpdate(buildSyncEntityUpdate(entity)).Build()
+}
+
+func buildRecreateSyncEntityExpression(entity *SyncEntity) (expression.Expression, error) {
+	update := buildSyncEntityUpdate(entity)
+	// Populate attributes that a normal update leaves untouched.
+	update = setIfNotNil(update, "DataType", entity.DataType)
+	update = setIfNotNil(update, "Ctime", entity.Ctime)
+	update = setIfNotNil(update, "ClientDefinedUniqueTag", entity.ClientDefinedUniqueTag)
+	update = setIfNotNil(update, "OriginatorCacheGUID", entity.OriginatorCacheGUID)
+	update = setIfNotNil(update, "OriginatorClientItemID", entity.OriginatorClientItemID)
+
+	cond := expression.AttributeNotExists(expression.Name(pk))
+	return expression.NewBuilder().WithCondition(cond).WithUpdate(update).Build()
+}
+
+func setIfNotNil[T any](update expression.UpdateBuilder, name string, value *T) expression.UpdateBuilder {
 	if value == nil {
 		return update
 	}
-	return update.Set(expression.Name(name), expression.IfNotExists(expression.Name(name), expression.Value(value)))
+	return update.Set(expression.Name(name), expression.Value(value))
+}
+
+// recreatePurgedSyncEntity recreates a contact info sync item whose plaintext
+// predecessor may have been purged. Recreation only happens if the item is
+// missing and its client tag item still exists, so only entities that were
+// previously inserted (and counted towards quota) can be recreated.
+func (dynamo *Dynamo) recreatePurgedSyncEntity(
+	ctx context.Context,
+	entity *SyncEntity,
+	key map[string]types.AttributeValue,
+	isSoftDelete bool,
+) (bool, bool, error) {
+	expr, err := buildRecreateSyncEntityExpression(entity)
+	if err != nil {
+		return false, false, fmt.Errorf("error building expression to recreate sync entity: %w", err)
+	}
+	tagItemKey, err := attributevalue.MarshalMap(
+		NewServerClientUniqueTagItemQuery(entity.ClientID, *entity.ClientDefinedUniqueTag, false))
+	if err != nil {
+		return false, false, fmt.Errorf("error marshalling tag item key to recreate sync entity: %w", err)
+	}
+	tagCond, err := expression.NewBuilder().
+		WithCondition(expression.AttributeExists(expression.Name(pk))).Build()
+	if err != nil {
+		return false, false, fmt.Errorf("error building tag condition to recreate sync entity: %w", err)
+	}
+
+	updateSyncItem := types.TransactWriteItem{
+		Update: &types.Update{
+			Key:                       key,
+			ExpressionAttributeNames:  expr.Names(),
+			ExpressionAttributeValues: expr.Values(),
+			ConditionExpression:       expr.Condition(),
+			UpdateExpression:          expr.Update(),
+			TableName:                 aws.String(Table),
+		},
+	}
+	// A soft delete must also remove the tag item; the conditional delete
+	// doubles as the existence check.
+	tagItemOp := types.TransactWriteItem{
+		ConditionCheck: &types.ConditionCheck{
+			Key:                      tagItemKey,
+			ExpressionAttributeNames: tagCond.Names(),
+			ConditionExpression:      tagCond.Condition(),
+			TableName:                aws.String(Table),
+		},
+	}
+	if isSoftDelete {
+		tagItemOp = types.TransactWriteItem{
+			Delete: &types.Delete{
+				Key:                      tagItemKey,
+				ExpressionAttributeNames: tagCond.Names(),
+				ConditionExpression:      tagCond.Condition(),
+				TableName:                aws.String(Table),
+			},
+		}
+	}
+
+	_, err = dynamo.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{updateSyncItem, tagItemOp},
+	})
+	if err != nil && isTransactConditionalCheckFailed(err) {
+		return true, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("error recreating sync item in a transaction: %w", err)
+	}
+	return false, isSoftDelete, nil
 }
 
 func (dynamo *Dynamo) softDeleteSyncEntityWithClientTag(
@@ -662,9 +748,8 @@ func (dynamo *Dynamo) softDeleteSyncEntityWithClientTag(
 	key map[string]types.AttributeValue,
 	expr expression.Expression,
 ) (bool, bool, error) {
-	pk := PrimaryKey{
-		ClientID: entity.ClientID, ID: clientTagItemPrefix + *entity.ClientDefinedUniqueTag}
-	tagItemKey, err := attributevalue.MarshalMap(pk)
+	tagItemKey, err := attributevalue.MarshalMap(
+		NewServerClientUniqueTagItemQuery(entity.ClientID, *entity.ClientDefinedUniqueTag, false))
 	if err != nil {
 		return false, false, fmt.Errorf("error marshalling key to update sync entity: %w", err)
 	}
