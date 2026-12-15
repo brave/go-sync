@@ -662,6 +662,13 @@ func buildRecreateSyncEntityExpression(entity *SyncEntity) (expression.Expressio
 	update = setIfNotNil(update, "ClientDefinedUniqueTag", entity.ClientDefinedUniqueTag)
 	update = setIfNotNil(update, "OriginatorCacheGUID", entity.OriginatorCacheGUID)
 	update = setIfNotNil(update, "OriginatorClientItemID", entity.OriginatorClientItemID)
+	// Default Deleted and Folder as on insert, since update commits may omit them.
+	if entity.Deleted == nil {
+		update = update.Set(expression.Name("Deleted"), expression.Value(false))
+	}
+	if entity.Folder == nil {
+		update = update.Set(expression.Name("Folder"), expression.Value(false))
+	}
 
 	cond := expression.AttributeNotExists(expression.Name(pk))
 	return expression.NewBuilder().WithCondition(cond).WithUpdate(update).Build()
@@ -676,8 +683,8 @@ func setIfNotNil[T any](update expression.UpdateBuilder, name string, value *T) 
 
 // recreatePurgedSyncEntity recreates a contact info sync item whose plaintext
 // predecessor may have been purged. Recreation only happens if the item is
-// missing and its client tag item still exists, so only entities that were
-// previously inserted (and counted towards quota) can be recreated.
+// missing and its client tag item still exists. The tag item is marked as
+// recreated, so each tag can only recreate a single sync item once.
 func (dynamo *Dynamo) recreatePurgedSyncEntity(
 	ctx context.Context,
 	entity *SyncEntity,
@@ -693,10 +700,14 @@ func (dynamo *Dynamo) recreatePurgedSyncEntity(
 	if err != nil {
 		return false, false, fmt.Errorf("error marshalling tag item key to recreate sync entity: %w", err)
 	}
-	tagCond, err := expression.NewBuilder().
-		WithCondition(expression.AttributeExists(expression.Name(pk))).Build()
+	recreated := expression.Name("Recreated")
+	tagCond := expression.AttributeExists(expression.Name(pk)).And(expression.AttributeNotExists(recreated))
+	tagExpr, err := expression.NewBuilder().
+		WithCondition(tagCond).
+		WithUpdate(expression.Set(recreated, expression.Value(true))).
+		Build()
 	if err != nil {
-		return false, false, fmt.Errorf("error building tag condition to recreate sync entity: %w", err)
+		return false, false, fmt.Errorf("error building tag expression to recreate sync entity: %w", err)
 	}
 
 	updateSyncItem := types.TransactWriteItem{
@@ -709,29 +720,36 @@ func (dynamo *Dynamo) recreatePurgedSyncEntity(
 			TableName:                 aws.String(Table),
 		},
 	}
-	// A soft delete must also remove the tag item; the conditional delete
-	// doubles as the existence check.
-	tagItemOp := types.TransactWriteItem{
-		ConditionCheck: &types.ConditionCheck{
-			Key:                      tagItemKey,
-			ExpressionAttributeNames: tagCond.Names(),
-			ConditionExpression:      tagCond.Condition(),
-			TableName:                aws.String(Table),
+	markTagItem := types.TransactWriteItem{
+		Update: &types.Update{
+			Key:                       tagItemKey,
+			ExpressionAttributeNames:  tagExpr.Names(),
+			ExpressionAttributeValues: tagExpr.Values(),
+			ConditionExpression:       tagExpr.Condition(),
+			UpdateExpression:          tagExpr.Update(),
+			TableName:                 aws.String(Table),
 		},
 	}
+	// A soft delete must remove the tag item instead, under the same condition.
 	if isSoftDelete {
-		tagItemOp = types.TransactWriteItem{
+		var tagDeleteExpr expression.Expression
+		tagDeleteExpr, err = expression.NewBuilder().WithCondition(tagCond).Build()
+		if err != nil {
+			return false, false, fmt.Errorf("error building tag expression to recreate sync entity: %w", err)
+		}
+		markTagItem = types.TransactWriteItem{
 			Delete: &types.Delete{
-				Key:                      tagItemKey,
-				ExpressionAttributeNames: tagCond.Names(),
-				ConditionExpression:      tagCond.Condition(),
-				TableName:                aws.String(Table),
+				Key:                       tagItemKey,
+				ExpressionAttributeNames:  tagDeleteExpr.Names(),
+				ExpressionAttributeValues: tagDeleteExpr.Values(),
+				ConditionExpression:       tagDeleteExpr.Condition(),
+				TableName:                 aws.String(Table),
 			},
 		}
 	}
 
 	_, err = dynamo.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: []types.TransactWriteItem{updateSyncItem, tagItemOp},
+		TransactItems: []types.TransactWriteItem{updateSyncItem, markTagItem},
 	})
 	if err != nil && isTransactConditionalCheckFailed(err) {
 		return true, false, nil
