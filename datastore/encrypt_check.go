@@ -2,9 +2,8 @@ package datastore
 
 import (
 	"errors"
-	"strconv"
 
-	sentry "github.com/getsentry/sentry-go"
+	"github.com/rs/zerolog/log"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/brave/go-sync/schema/protobuf/sync_pb"
@@ -19,7 +18,7 @@ const (
 var ErrEntityHasPlaintextSpecifics = errors.New("entity must not contain plaintext specifics")
 
 // checkEntityEncrypted returns an error if the entity carries plaintext
-// specifics, reporting it to Sentry.
+// specifics, logging it.
 func checkEntityEncrypted(entity *sync_pb.SyncEntity, dataType int) error {
 	if isEncryptionExempt(entity.GetSpecifics(), dataType) {
 		return nil
@@ -27,10 +26,7 @@ func checkEntityEncrypted(entity *sync_pb.SyncEntity, dataType int) error {
 	if !hasPlaintextSpecifics(entity.GetSpecifics()) {
 		return nil
 	}
-	sentry.WithScope(func(scope *sentry.Scope) {
-		scope.SetTag("data_type", strconv.Itoa(dataType))
-		sentry.CaptureException(ErrEntityHasPlaintextSpecifics)
-	})
+	log.Error().Err(ErrEntityHasPlaintextSpecifics).Int("data_type", dataType).Msg("Plaintext specifics rejected")
 	return ErrEntityHasPlaintextSpecifics
 }
 
