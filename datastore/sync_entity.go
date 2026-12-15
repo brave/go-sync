@@ -58,6 +58,7 @@ type SyncEntity struct {
 	UniquePosition         []byte  `dynamodbav:",omitempty"`
 	DataTypeMtime          *string
 	ExpirationTime         *int64
+	Purged                 *bool `dynamodbav:",omitempty"`
 }
 
 // SyncEntityByClientIDID implements sort.Interface for []SyncEntity based on
@@ -555,6 +556,7 @@ func (dynamo *Dynamo) UpdateSyncEntity(ctx context.Context, entity *SyncEntity, 
 	update = update.Set(expression.Name("Mtime"), expression.Value(entity.Mtime))
 	update = update.Set(expression.Name("Specifics"), expression.Value(entity.Specifics))
 	update = update.Set(expression.Name("DataTypeMtime"), expression.Value(entity.DataTypeMtime))
+	update = update.Remove(expression.Name("Purged"))
 
 	// Update optional fields only if the value is not null.
 	if entity.UniquePosition != nil {
@@ -764,20 +766,26 @@ func (dynamo *Dynamo) GetUpdatesForType(
 		return false, syncEntities, fmt.Errorf("error unmarshalling updated sync entities: %w", err)
 	}
 
-	// filter out any expired items, i.e. history sync entities over 90 days old
+	filteredSyncEntities := filterRetrievableSyncEntities(syncEntities)
+	sort.Sort(SyncEntityByMtime(filteredSyncEntities))
+	return hasChangesRemaining, filteredSyncEntities, nil
+}
+
+// filterRetrievableSyncEntities filters out purged items and expired items,
+// i.e. history sync entities over 90 days old.
+func filterRetrievableSyncEntities(syncEntities []SyncEntity) []SyncEntity {
 	nowUnix := time.Now().Unix()
 	var filteredSyncEntities []SyncEntity
 	for _, syncEntity := range syncEntities {
-		if syncEntity.ExpirationTime != nil && *syncEntity.ExpirationTime > 0 {
-			if *syncEntity.ExpirationTime < nowUnix {
-				continue
-			}
+		if syncEntity.Purged != nil && *syncEntity.Purged {
+			continue
+		}
+		if syncEntity.ExpirationTime != nil && *syncEntity.ExpirationTime > 0 && *syncEntity.ExpirationTime < nowUnix {
+			continue
 		}
 		filteredSyncEntities = append(filteredSyncEntities, syncEntity)
 	}
-
-	sort.Sort(SyncEntityByMtime(filteredSyncEntities))
-	return hasChangesRemaining, filteredSyncEntities, nil
+	return filteredSyncEntities
 }
 
 func validatePBEntity(entity *sync_pb.SyncEntity) error {

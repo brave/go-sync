@@ -325,6 +325,8 @@ func (suite *SyncEntityTestSuite) TestUpdateSyncEntity_Basic() {
 	entity2.ID = "id2"
 	entity3 := entity1
 	entity3.ID = "id3"
+	entity3.Specifics = nil
+	entity3.Purged = aws.Bool(true)
 	_, err := suite.dynamo.InsertSyncEntity(context.Background(), &entity1)
 	suite.Require().NoError(err, "InsertSyncEntity should succeed")
 	_, err = suite.dynamo.InsertSyncEntity(context.Background(), &entity2)
@@ -363,7 +365,7 @@ func (suite *SyncEntityTestSuite) TestUpdateSyncEntity_Basic() {
 	suite.False(conflict, "Successful update should not have conflict")
 	suite.False(deleted, "Non-delete operation should return false")
 
-	// Update with nil Folder and Deleted
+	// Update with nil Folder and Deleted, which should also clear Purged.
 	updateEntity3 := updateEntity1
 	updateEntity3.ID = "id3"
 	updateEntity3.Folder = nil
@@ -545,6 +547,13 @@ func (suite *SyncEntityTestSuite) TestGetUpdatesForType() {
 	entity5.ID = "id5"
 	entity5.ExpirationTime = aws.Int64(time.Now().Unix() - 300)
 
+	// purged item
+	entity6 := entity2
+	entity6.ClientID = "client2"
+	entity6.ID = "id6"
+	entity6.Specifics = nil
+	entity6.Purged = aws.Bool(true)
+
 	_, err := suite.dynamo.InsertSyncEntity(context.Background(), &entity1)
 	suite.Require().NoError(err, "InsertSyncEntity should succeed")
 	_, err = suite.dynamo.InsertSyncEntity(context.Background(), &entity2)
@@ -554,6 +563,8 @@ func (suite *SyncEntityTestSuite) TestGetUpdatesForType() {
 	_, err = suite.dynamo.InsertSyncEntity(context.Background(), &entity4)
 	suite.Require().NoError(err, "InsertSyncEntity should succeed")
 	_, err = suite.dynamo.InsertSyncEntity(context.Background(), &entity5)
+	suite.Require().NoError(err, "InsertSyncEntity should succeed")
+	_, err = suite.dynamo.InsertSyncEntity(context.Background(), &entity6)
 	suite.Require().NoError(err, "InsertSyncEntity should succeed")
 
 	// Get all updates for type 123 and client1 using token = 0.
